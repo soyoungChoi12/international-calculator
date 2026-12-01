@@ -13,11 +13,21 @@ from data import travel_rates
 from data.travel_rates import GRADES, PAYMENT_CORPORATE, PAYMENT_PERSONAL, PAYMENT_METHODS, ROLES
 from services.destination_grade_service import list_countries, resolve_destination_grade
 from services.hana_fx import quote_caption
-from services import cfb_writer, excel_export, hana_fx, hwp_export, plan_excel_export, plan_parser, travel_calculator
+from services import (
+    cfb_writer,
+    excel_export,
+    hana_fx,
+    hangul_reader,
+    hwp_export,
+    plan_excel_export,
+    plan_parser,
+    travel_calculator,
+)
 
 importlib.reload(travel_rates)
 importlib.reload(travel_calculator)
 importlib.reload(excel_export)
+importlib.reload(hangul_reader)
 importlib.reload(plan_parser)
 importlib.reload(cfb_writer)
 importlib.reload(hwp_export)
@@ -32,7 +42,13 @@ from services.plan_excel_export import (
     build_party_plan_excel_bytes,
     plan_excel_filename_for_party,
 )
-from services.plan_parser import PlanDocument, parse_plan_pdf, parse_plan_text
+from services.plan_parser import (
+    PlanDocument,
+    budget_preview_rows,
+    parse_plan_bytes,
+    parse_plan_text,
+    schedule_preview_rows,
+)
 from services.travel_calculator import (
     PartyMember,
     PartyResult,
@@ -214,11 +230,24 @@ def _apply_plan_to_form(plan: PlanDocument, traveler_index: int = 0) -> None:
         st.session_state[f"stay_days_{stay_id}_{departure}_{return_on}"] = trip_days
 
 
+def _preview_markdown_table(rows: list[dict[str, str]]) -> str:
+    if not rows:
+        return ""
+    keys = list(rows[0].keys())
+    lines = [
+        "| " + " | ".join(keys) + " |",
+        "| " + " | ".join("---" for _ in keys) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join((row.get(key) or "").replace("|", "/") for key in keys) + " |")
+    return "\n".join(lines)
+
+
 def _render_plan_loader() -> None:
     with st.container(border=True):
         st.subheader("0. 계획안")
-        st.caption("계획안 PDF를 첨부하면 출장자·일정·출장지·항공료·준비금을 채웁니다. 출장자가 여러 명이면 한 번에 계산하고, Excel·해외출장 계획 엑셀은 인원별 시트로, 심사신청서는 합산 예산으로 받습니다.")
-        uploaded = st.file_uploader("계획안 PDF 첨부", type=["pdf"])
+        st.caption("계획안·심사신청서(PDF, HWP, HWPX)를 첨부하면 출장자·일정·출장지·항공료·준비금을 채웁니다. 한글 표는 셀 단위로 읽어 출장일정·소요예산을 심사신청서 표 형태로 보여 줍니다.")
+        uploaded = st.file_uploader("계획안 첨부", type=["pdf", "hwp", "hwpx"])
         load_clicked = st.button(
             "계획안 불러오기",
             type="primary",
@@ -227,9 +256,9 @@ def _render_plan_loader() -> None:
         )
         if load_clicked and uploaded is not None:
             try:
-                plan = parse_plan_pdf(uploaded.getvalue())
+                plan = parse_plan_bytes(uploaded.getvalue(), filename=uploaded.name or "")
             except Exception as exc:
-                st.error(f"PDF를 읽지 못했습니다. {exc}")
+                st.error(f"계획안을 읽지 못했습니다. {exc}")
             else:
                 _apply_plan_to_form(plan)
                 st.rerun()
@@ -263,6 +292,19 @@ def _render_plan_loader() -> None:
         lines.append(f"- 계산 반영: {place}{grade} · 항공료 {plan.airfare_krw:,}원 · 준비금 {plan.preparation_krw:,}원")
         st.markdown("**불러온 항목**")
         st.write("\n".join(lines))
+        st.markdown("**심사신청서 표**")
+        schedule_table = schedule_preview_rows(plan)
+        if schedule_table:
+            st.caption("3. 출장일정")
+            st.markdown(_preview_markdown_table(schedule_table))
+        else:
+            st.caption("3. 출장일정 — 일자별 표를 찾지 못했습니다. 출국일·귀국일을 확인하면 계산 후 채워집니다.")
+        budget_table = budget_preview_rows(plan)
+        if budget_table:
+            st.caption("6. 소요예산")
+            st.markdown(_preview_markdown_table(budget_table))
+        else:
+            st.caption("6. 소요예산 — 여비 계산 후 심사신청서에 표로 들어갑니다.")
         if plan.grade_message:
             st.success(plan.grade_message)
         for warn in plan.warnings:

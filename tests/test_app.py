@@ -211,6 +211,21 @@ def test_plan_upload_section_is_visible():
     at.run()
     assert any(item.value == "0. 계획안" for item in at.subheader)
     assert any(button.label == "계획안 불러오기" for button in at.button)
+    assert any("HWP" in str(item.value) for item in at.caption)
+
+
+def test_loaded_plan_shows_review_form_tables():
+    from services.plan_parser import parse_plan_text
+    from tests.test_plan_parser import AROUNDX_REVIEW_PLAN
+
+    at = AppTest.from_file(str(APP_PATH))
+    at.session_state["plan_document"] = parse_plan_text(AROUNDX_REVIEW_PLAN)
+    at.run()
+    assert not at.exception
+    markdown = "\n".join(str(item.value) for item in at.markdown)
+    assert "심사신청서 표" in markdown
+    assert "10.25" in markdown or "일정" in markdown
+    assert any("출장일정" in str(item.value) for item in at.caption)
 
 
 def test_plan_session_prefills_traveler_and_trip():

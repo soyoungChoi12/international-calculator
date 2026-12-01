@@ -156,11 +156,14 @@ def test_kyoto_fields_match_example_shape():
     assert "IVS 2026 Kyoto 참관" in fields["purpose"]
     assert fields["region"] == "◦ 일본 교토(출장지역 ‘나’ 지역)"
     assert "2026.6.30.(화).~2026.7.3(금), 3박 4일 일정" in fields["schedule"]
+    assert "일정 | 세부일정 | 비고" in fields["schedule"]
     assert "IVS 2026 Kyoto" in fields["event"]
     assert fields["traveler"] == "◦ 글로벌본부 글로벌전략협업팀 이한주 전임"
     assert fields["budget_who"] == "이한주\n전임"
     assert fields["category_who"] == "출장자 1인"
     assert "총 1,727,210원(나 지역, 3박 4일)" in fields["budget"]
+    assert "구분 | 비용(원) | 인원수 | 산출내역(1인기준)" in fields["budget"]
+    assert "항공운임 | 520,300 |" in fields["budget"]
     assert "왕복항공료 : 520,300원 (김포 - 간사이공항)" in fields["budget"]
     assert "대중교통운임비(공항) : 30,000원" in fields["budget"]
     assert "숙박비 : 566,410원($123x3=$369)" in fields["budget"]

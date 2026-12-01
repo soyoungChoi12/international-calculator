@@ -10,6 +10,7 @@ from io import BytesIO
 from data.destination_grades import CITY_ALIASES, CITY_GRADES, COUNTRY_ALIASES, COUNTRY_GRADES
 from data.travel_rates import ROLES
 from services.destination_grade_service import resolve_destination_grade
+from services.hangul_reader import HangulExtract, HangulTable, extract_document
 
 _TITLE_TO_ROLE = {
     "센터장": "센터장",
@@ -71,6 +72,8 @@ class PlanDocument:
     headquarters: str = ""
     purpose_lines: tuple[str, ...] = ()
     itinerary: tuple[tuple[date, str], ...] = ()
+    schedule_rows: tuple[tuple[str, ...], ...] = ()
+    budget_rows: tuple[tuple[str, ...], ...] = ()
     airfare_note: str = ""
     warnings: tuple[str, ...] = ()
     raw_text: str = field(default="", repr=False)
@@ -84,14 +87,25 @@ def extract_pdf_text(data: bytes) -> str:
 
 
 def parse_plan_pdf(data: bytes) -> PlanDocument:
-    return parse_plan_text(extract_pdf_text(data))
+    return parse_plan_bytes(data, filename="plan.pdf")
+
+
+def parse_plan_bytes(data: bytes, filename: str = "") -> PlanDocument:
+    extracted = extract_document(data, filename)
+    return parse_plan_text(extracted.text, extracted=extracted)
 
 
 def refresh_plan_document(plan: PlanDocument | None) -> PlanDocument | None:
     """세션에 남은 이전 PlanDocument도 현재 필드로 다시 읽는다."""
     if plan is None:
         return None
-    if hasattr(plan, "purpose_lines") and hasattr(plan, "itinerary") and hasattr(plan, "airfare_note"):
+    if (
+        hasattr(plan, "purpose_lines")
+        and hasattr(plan, "itinerary")
+        and hasattr(plan, "airfare_note")
+        and hasattr(plan, "schedule_rows")
+        and hasattr(plan, "budget_rows")
+    ):
         return plan
     raw = getattr(plan, "raw_text", "") or ""
     if raw:
@@ -99,7 +113,7 @@ def refresh_plan_document(plan: PlanDocument | None) -> PlanDocument | None:
     return plan
 
 
-def parse_plan_text(text: str) -> PlanDocument:
+def parse_plan_text(text: str, extracted: HangulExtract | None = None) -> PlanDocument:
     compact = _compact(text)
     period = _section(compact, ("출장기간 및 장소", "출장기간", "출장 기간", "출장일정", "출장 일정"))
     traveler_section = _section(compact, ("출장자",))
@@ -119,6 +133,17 @@ def parse_plan_text(text: str) -> PlanDocument:
     travelers = _parse_travelers(traveler_section)
     if not travelers:
         travelers = _parse_travelers(_section(compact, ("기안자",)))
+
+    tables = extracted.tables if extracted is not None else _markdown_tables(compact)
+    schedule_rows = _schedule_rows_from_tables(tables)
+    budget_rows = _budget_rows_from_tables(tables)
+    itinerary = tuple(_parse_itinerary(compact, departure, return_on, city, event_name))
+    if not itinerary:
+        itinerary = tuple(_parse_dotted_itinerary(compact, departure, return_on))
+    if not schedule_rows:
+        schedule_rows = tuple(_schedule_rows_from_itinerary(itinerary, period or compact))
+    if not budget_rows:
+        budget_rows = tuple(_budget_rows_from_text(compact))
 
     warnings: list[str] = []
     if not travelers:
@@ -148,7 +173,9 @@ def parse_plan_text(text: str) -> PlanDocument:
         preparation_items=tuple(_parse_preparation_items(compact)),
         headquarters=_parse_headquarters(compact),
         purpose_lines=tuple(_parse_purpose_lines(compact, event_name)),
-        itinerary=tuple(_parse_itinerary(compact, departure, return_on, city, event_name)),
+        itinerary=itinerary,
+        schedule_rows=schedule_rows,
+        budget_rows=budget_rows,
         airfare_note=_parse_airfare_note(compact),
         warnings=tuple(warnings),
         raw_text=text,
@@ -538,6 +565,210 @@ def _itinerary_extras(chunk: str) -> str:
     if re.search(r"East\s*Asia\s*Startup\s*Nexus", chunk, re.I):
         extras.append("AWS 주관 East Asia Startup Nexus 참가")
     return ", ".join(extras)
+
+
+def _header_blob(row: tuple[str, ...]) -> str:
+    return " ".join(row).replace(" ", "")
+
+
+def _looks_schedule_header(row: tuple[str, ...]) -> bool:
+    blob = _header_blob(row)
+    return "일정" in blob and any(token in blob for token in ("세부", "일자", "비고"))
+
+
+def _looks_budget_header(row: tuple[str, ...]) -> bool:
+    blob = _header_blob(row)
+    return "구분" in blob and any(token in blob for token in ("비용", "금액", "원"))
+
+
+def _markdown_tables(text: str) -> tuple[HangulTable, ...]:
+    tables: list[HangulTable] = []
+    current: list[tuple[str, ...]] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("|") and line.endswith("|") and not re.fullmatch(r"\|[\s\-:|]+\|", line):
+            cells = tuple(part.strip() for part in line.strip("|").split("|"))
+            current.append(cells)
+            continue
+        if current:
+            tables.append(HangulTable(rows=tuple(current), n_cols=max(len(row) for row in current)))
+            current = []
+    if current:
+        tables.append(HangulTable(rows=tuple(current), n_cols=max(len(row) for row in current)))
+    return tuple(tables)
+
+
+_BUDGET_LABELS = ("항공운임", "항공료", "숙박", "식비", "일비", "준비금", "합계", "대중교통", "교통비")
+
+
+def _schedule_rows_from_tables(tables: tuple[HangulTable, ...]) -> tuple[tuple[str, ...], ...]:
+    for table in tables:
+        if len(table.rows) < 2:
+            continue
+        start = next((index for index, row in enumerate(table.rows) if _looks_schedule_header(row)), None)
+        if start is None:
+            continue
+        header = table.rows[start]
+        body = [row for row in table.rows[start + 1 :] if any(cell.strip() for cell in row)]
+        if header and header[0].startswith("※"):
+            width = max((len(row) for row in body), default=4)
+            header = ("일정", "시간", "세부일정", "비고")[:width]
+        last_date = ""
+        aligned: list[tuple[str, ...]] = []
+        for row in body:
+            cells = list(row)
+            if cells and re.match(r"^\d{1,2}\.\d{1,2}", cells[0]):
+                last_date = cells[0]
+            elif cells and cells[0] in {"오전", "오후"} and last_date:
+                cells = [last_date, *cells][: len(header) or 4]
+            aligned.append(tuple(cells))
+        return (header, *aligned)
+    return ()
+
+
+def _budget_rows_from_tables(tables: tuple[HangulTable, ...]) -> tuple[tuple[str, ...], ...]:
+    for table in tables:
+        cells = [cell.strip() for row in table.rows for cell in row if cell.strip()]
+        if "구분" not in cells[:8]:
+            continue
+        if not any(token in cells[:8] for token in ("비용(원)", "비용", "금액")):
+            continue
+        index = 0
+        header_tokens = {"구분", "비용(원)", "비용", "금액", "인원수", "산출내역(1인기준)", "산출내역"}
+        while index < len(cells) and cells[index] in header_tokens:
+            index += 1
+        rows: list[tuple[str, ...]] = [("구분", "비용(원)", "인원수", "산출내역(1인기준)")]
+        labels = set(_BUDGET_LABELS)
+        while index < len(cells):
+            label = cells[index]
+            index += 1
+            chunk: list[str] = []
+            while index < len(cells) and cells[index] not in labels:
+                chunk.append(cells[index])
+                index += 1
+            if label not in labels:
+                continue
+            if chunk and not re.search(r"\d", chunk[0]):
+                extra = chunk.pop(0)
+                chunk.append(extra)
+            while len(chunk) < 3:
+                chunk.append("")
+            rows.append((label, chunk[0], chunk[1], " ".join(part for part in chunk[2:] if part)))
+        if len(rows) > 1:
+            return tuple(rows)
+    return ()
+
+
+def _schedule_rows_from_itinerary(
+    itinerary: tuple[tuple[date, str], ...], period: str
+) -> tuple[tuple[str, ...], ...]:
+    if not itinerary:
+        return ()
+    rows: list[tuple[str, ...]] = [("일정", "세부일정", "비고")]
+    for day, summary in itinerary:
+        note = ""
+        detail = summary
+        if "직항" in summary:
+            note = "직항"
+            detail = summary.replace("직항", "").strip(" ,")
+        rows.append((_fmt_short_date(day), detail, note))
+    return tuple(rows)
+
+
+def _fmt_short_date(value: date) -> str:
+    dow = "월화수목금토일"[value.weekday()]
+    return f"{value.month}.{value.day}.({dow})"
+
+
+def _budget_rows_from_text(text: str) -> tuple[tuple[str, ...], ...]:
+    airfare = _parse_airfare(text)
+    domestic = _parse_domestic(text)
+    prep = _parse_preparation(text)
+    if not any((airfare, domestic, prep)):
+        return ()
+    rows: list[tuple[str, ...]] = [("구분", "비용(원)", "인원수", "산출내역(1인기준)")]
+    if airfare:
+        rows.append(("항공운임", f"{airfare:,}", "1인", f"{airfare:,}원"))
+    if domestic:
+        rows.append(("대중교통", f"{domestic:,}", "1인", f"{domestic:,}원"))
+    if prep:
+        rows.append(("준비금", f"{prep:,}", "1인", "여행자보험 등"))
+    return tuple(rows)
+
+
+def _parse_dotted_itinerary(
+    text: str, start: date | None, end: date | None
+) -> list[tuple[date, str]]:
+    if start is None:
+        return []
+    items: list[tuple[date, str]] = []
+    for match in re.finditer(
+        r"(?:(?:20)?(\d{2})[.\-/])?(\d{1,2})[.\-/](\d{1,2})\s*\.?\s*\(\s*([월화수목금토일])\s*\)\s*[.:]?\s*(.+)",
+        text,
+    ):
+        month = int(match.group(2))
+        day_n = int(match.group(3))
+        try:
+            day = date(start.year, month, day_n)
+        except ValueError:
+            continue
+        if end and (day < start or day > end):
+            continue
+        summary = _clean_line(match.group(5))
+        if not summary or "~" in summary or summary.startswith(",") or re.match(r"^[,.\s]*\d+\s*박", summary):
+            continue
+        items.append((day, summary))
+    return items
+
+
+def schedule_preview_rows(plan: PlanDocument | None) -> list[dict[str, str]]:
+    if plan is None:
+        return []
+    rows = list(getattr(plan, "schedule_rows", ()) or ())
+    if not rows and plan.itinerary:
+        rows = list(_schedule_rows_from_itinerary(plan.itinerary, plan.schedule_text))
+    if not rows:
+        return []
+    header = rows[0]
+    body = rows[1:] if _looks_schedule_header(header) or header[:3] == ("일정", "시간", "세부일정") or header[:3] == ("일정", "세부일정", "비고") else rows
+    keys = [cell.strip() or f"열{index}" for index, cell in enumerate(header, start=1)]
+    if not keys or keys[0] in {"일정", "일자"}:
+        pass
+    elif not _looks_schedule_header(header):
+        keys = ["일정", "세부일정", "비고"][: max(len(header), 1)]
+        body = rows
+    preview: list[dict[str, str]] = []
+    for row in body:
+        item = {}
+        for index, key in enumerate(keys):
+            item[key] = row[index].replace("\n", " ") if index < len(row) else ""
+        if any(value.strip() for value in item.values()):
+            preview.append(item)
+    return preview
+
+
+def budget_preview_rows(plan: PlanDocument | None) -> list[dict[str, str]]:
+    if plan is None:
+        return []
+    rows = list(getattr(plan, "budget_rows", ()) or ())
+    if not rows:
+        rows = list(_budget_rows_from_text(plan.raw_text or ""))
+    if not rows:
+        return []
+    header = rows[0]
+    body = rows[1:] if _looks_budget_header(header) else rows
+    keys = [cell.strip() or f"열{index}" for index, cell in enumerate(header, start=1)]
+    if not _looks_budget_header(header):
+        keys = ["구분", "비용(원)", "인원수", "산출내역(1인기준)"][: max(len(header), 2)]
+        body = rows
+    preview: list[dict[str, str]] = []
+    for row in body:
+        item = {}
+        for index, key in enumerate(keys):
+            item[key] = row[index].replace("\n", " ") if index < len(row) else ""
+        if any(value.strip() for value in item.values()):
+            preview.append(item)
+    return preview
 
 
 def _parse_itinerary(

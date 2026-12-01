@@ -1,4 +1,4 @@
-# Streamlit Cloud rebuild 2026-09-15 lodging-1.5x
+# Streamlit Cloud rebuild 2026-12-01 hangul-table-preview
 streamlit==1.62.0
 openpyxl==3.1.5
 pypdf==6.16.2

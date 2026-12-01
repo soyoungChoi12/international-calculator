@@ -5,7 +5,14 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from services.plan_parser import parse_plan_pdf, parse_plan_text, refresh_plan_document, role_from_title
+from services.plan_parser import (
+    budget_preview_rows,
+    parse_plan_pdf,
+    parse_plan_text,
+    refresh_plan_document,
+    role_from_title,
+    schedule_preview_rows,
+)
 
 SAMPLE_PLAN = """
 년 정글 해외 프로그램 2026 AroundX - GTM
@@ -89,6 +96,9 @@ def test_sample_plan_fills_traveler_dates_place_and_costs():
     assert plan.domestic_krw == 30_000
     assert plan.headquarters == "글로벌본부" or "글로벌전략협업팀" in (plan.travelers[0].team if plan.travelers else "")
     assert "IVS" in plan.event_name or "IVS" in plan.purpose
+    budget = budget_preview_rows(plan)
+    assert budget
+    assert any("520,300" in " ".join(row.values()) for row in budget)
 
 
 def test_multiple_travelers_keep_roles():
@@ -117,6 +127,9 @@ def test_glued_review_form_strips_team_prefix_and_reads_weekday_dates():
     assert "5박 6일" in plan.schedule_text
     assert plan.country == "싱가포르"
     assert not plan.warnings
+    schedule = schedule_preview_rows(plan)
+    assert schedule
+    assert any("10.25" in " ".join(row.values()) for row in schedule)
 
 
 

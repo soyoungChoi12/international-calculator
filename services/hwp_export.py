@@ -184,6 +184,15 @@ def _schedule_text(
     city = (plan.city.strip() if plan and plan.city else "")
     from_gimpo = bool(plan and "김포" in (_plan_get(plan, "airfare_note") or ""))
     span = (end - start).days
+    table_rows = list(_plan_get(plan, "schedule_rows", ()) or ())
+    if not table_rows:
+        built = [("일정", "세부일정", "비고")]
+        for offset in range(span + 1):
+            day = date.fromordinal(start.toordinal() + offset)
+            summary = by_day.get(day) or _default_day_summary(offset, span, event, city, from_gimpo)
+            built.append((_fmt_date(day, with_year=False), summary, ""))
+        table_rows = built
+    lines.extend(_table_lines(table_rows))
     for offset in range(span + 1):
         day = date.fromordinal(start.toordinal() + offset)
         summary = by_day.get(day) or _default_day_summary(offset, span, event, city, from_gimpo)
@@ -203,6 +212,17 @@ def _default_day_summary(offset: int, span: int, event: str, city: str, from_gim
 
 def _won(amount: int) -> str:
     return f"{int(amount):,}원"
+
+
+def _table_lines(rows: list[tuple[str, ...]] | tuple[tuple[str, ...], ...]) -> list[str]:
+    lines: list[str] = []
+    for index, row in enumerate(rows):
+        cells = [re.sub(r"\s+", " ", (cell or "").replace("\n", " ")).strip() for cell in row]
+        line = " | ".join(cells).strip(" |")
+        if not line:
+            continue
+        lines.append(line if index == 0 else f" {line}")
+    return lines
 
 
 def _budget_text(
@@ -238,8 +258,47 @@ def _budget_text(
     extras = [part for part in (grade_label, f"{nights}박 {days}일" if nights and days else "", f"{count}인" if count > 1 else "") if part]
     if extras:
         head += f"({', '.join(extras)})"
+    person_label = f"{count}인"
+    breakfast_nights = sum(item.breakfast_nights for item in items)
+    daily_rate = first.daily.rate_usd if len(daily_rates) == 1 else 0
+    meal_rate = first.meal.rate_usd if len(meal_rates) == 1 else 0
+    if lodging_boost_nights:
+        lodging_detail = f"${lodging_usd}, 숙박 {lodging_boost_nights}박 1.5배"
+    elif rate and nights:
+        per = rate * nights
+        lodging_detail = f"${rate}x{nights}=${per}" if count == 1 else f"${rate}x{nights}=${per} × {count}인"
+    else:
+        lodging_detail = ""
+    if daily_rate and days:
+        per_daily = daily_rate * days
+        daily_detail = f"${daily_rate}x{days}=${per_daily}" if count == 1 else f"${daily_rate}x{days}=${per_daily} × {count}인"
+    else:
+        daily_detail = ""
+    if breakfast_nights:
+        meal_detail = f"${meal_usd}, 조식 {breakfast_nights}일 1/3 공제"
+    elif meal_rate and days:
+        per_meal = meal_rate * days
+        meal_detail = f"${meal_rate}x{days}=${per_meal}" if count == 1 else f"${meal_rate}x{days}=${per_meal} × {count}인"
+    else:
+        meal_detail = ""
+    prep_note = "여행자보험 등"
+    prep_items = _plan_get(plan, "preparation_items", ()) if plan else ()
+    if prep_items:
+        prep_note = ", ".join(f"{label} {_won(truncate_to_ten(amount) * count)}" for label, amount in prep_items)
+    table_rows = [
+        ("구분", "비용(원)", "인원수", "산출내역(1인기준)"),
+        ("항공운임", f"{airfare:,}", person_label, f"{_won(airfare)}{_plan_get(plan, 'airfare_note') if plan else ''}"),
+        ("숙박", f"{lodging_krw:,}", person_label, lodging_detail),
+        ("식비", f"{meal_krw:,}", person_label, meal_detail),
+        ("일비", f"{daily_krw:,}", person_label, daily_detail),
+        ("준비금", f"{prep:,}", person_label, prep_note),
+        ("합계", f"{total:,}", person_label, ""),
+    ]
+    if domestic:
+        table_rows.insert(2, ("대중교통", f"{domestic:,}", person_label, f"{_won(domestic)}"))
     lines = [
         head,
+        *_table_lines(table_rows),
         f"  - 교통비 : {_won(transport)}",
         f"   ·왕복항공료 : {_won(airfare)}{_plan_get(plan, 'airfare_note') if plan else ''}",
     ]
@@ -254,9 +313,6 @@ def _budget_text(
         usd_note = f"(${rate}x{nights}=${per})" if count == 1 else f"(${rate}x{nights}=${per} × {count}인)"
     lines.append(f"   ·숙박비 : {_won(lodging_krw)}{usd_note}")
     lines.append("    ※실비 정산 예정")
-    daily_rate = first.daily.rate_usd if len(daily_rates) == 1 else 0
-    meal_rate = first.meal.rate_usd if len(meal_rates) == 1 else 0
-    breakfast_nights = sum(item.breakfast_nights for item in items)
     if daily_rate and days:
         per_daily = daily_rate * days
         daily_note = f"(${daily_rate}x{days}=${per_daily})" if count == 1 else f"(${daily_rate}x{days}=${per_daily} × {count}인)"
