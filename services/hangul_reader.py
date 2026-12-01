@@ -160,7 +160,7 @@ def _visible_text(payload: bytes) -> str:
     i = 0
     while i + 1 < len(payload):
         code = struct.unpack_from("<H", payload, i)[0]
-        if 1 <= code <= 8:
+        if 1 <= code <= 8 or code == 11:
             i += 16
             continue
         if code in (0, 13):

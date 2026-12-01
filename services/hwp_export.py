@@ -22,7 +22,23 @@ HWPTAG_PARA_CHAR_SHAPE = 68
 HWPTAG_PARA_LINE_SEG = 69
 HWPTAG_CTRL_HEADER = 71
 HWPTAG_LIST_HEADER = 72
+HWPTAG_TABLE = 77
 _DOW = "월화수목금토일"
+_NESTED_TBL_MARK = bytes.fromhex("0b00206c627400000000000000000b00")
+_SCHEDULE_CTRL = bytes.fromhex(
+    "206c627411232a280000000000000000ac7d00002a91000001000000"
+    "1b011b011b011b0157e15547000000000000"
+)
+_BUDGET_CTRL = bytes.fromhex(
+    "206c627410222a080000000000000000a87b0000cc2f000002000000"
+    "8d008d008d008d005ae15547000000000000"
+)
+_SCHEDULE_WIDTHS = (4486, 2631, 19773, 5282)
+_BUDGET_WIDTHS = (9701, 6056, 4126, 11773)
+_NESTED_SHAPE_HEAD = bytes.fromhex("0000000017000000")
+_NESTED_SHAPE_DATA = bytes.fromhex("000000001a000000")
+_NESTED_LINE_SEG = bytes.fromhex("00000000000000002003000020030000a8020000e0010000000000004049000000000600")
+_NESTED_PARA_HEADER = bytes.fromhex("050000800000000001000000010000000100000000800000")
 
 
 def hwp_filename(traveler_name: str, title: str, when: date, extra_count: int = 0) -> str:
@@ -96,12 +112,14 @@ def build_hwp_fields(
     count = len(results)
     return {
         "purpose": _purpose_text(plan),
-        "region": f"◦ {place}(출장지역 ‘{grade}’ 지역)" if place else "◦",
+        "region": f"◦ {place} (‘{grade}’ 등급)" if place else "◦",
         "schedule": _schedule_text(start, end, nights, days, plan),
+        "schedule_table": _schedule_table_rows(start, end, nights, days, plan),
         "event": _event_text(plan),
         "traveler": _traveler_text(traveler_name, title, team, plan, party=party),
         "budget_who": "" if count > 1 else _budget_who_text(traveler_name, title),
         "budget": _budget_text(results, plan, grade, nights, days),
+        "budget_table": _budget_table_rows(results, plan, grade, nights, days),
         "category": _category_text(plan),
         "category_who": f"출장자 {count}인",
     }
@@ -178,27 +196,85 @@ def _schedule_text(
 ) -> str:
     if start is None or end is None:
         return "◦"
-    lines = [f"◦ {_fmt_date(start)}.~{end.year}.{end.month}.{end.day}({_dow(end)}), {nights}박 {days}일 일정"]
+    lines = [f"◦ {_fmt_date(start)}.~{end.year}.{end.month}.{end.day}({_dow(end)}), {nights}박 {days}일"]
     by_day = {item[0]: item[1] for item in _plan_get(plan, "itinerary", ())}
     event = (plan.event_name.strip() if plan and plan.event_name else "") or "현지 일정"
     city = (plan.city.strip() if plan and plan.city else "")
     from_gimpo = bool(plan and "김포" in (_plan_get(plan, "airfare_note") or ""))
     span = (end - start).days
-    table_rows = list(_plan_get(plan, "schedule_rows", ()) or ())
-    if not table_rows:
-        built = [("일정", "세부일정", "비고")]
-        for offset in range(span + 1):
-            day = date.fromordinal(start.toordinal() + offset)
-            summary = by_day.get(day) or _default_day_summary(offset, span, event, city, from_gimpo)
-            built.append((_fmt_date(day, with_year=False), summary, ""))
-        table_rows = built
-    lines.extend(_table_lines(table_rows))
+    seen: set[str] = set()
     for offset in range(span + 1):
         day = date.fromordinal(start.toordinal() + offset)
         summary = by_day.get(day) or _default_day_summary(offset, span, event, city, from_gimpo)
-        lines.append(f" - {_fmt_date(day, with_year=False)} : {summary}")
-    lines.append("※추후 일정이 변경 또는 추가 될 수도 있음")
+        key = _fmt_date(day, with_year=False)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f" - {key} : {summary}")
+    lines.append("※ 세부일정은 현지 상황에 따라 변동될 수 있음")
     return "\n".join(lines)
+
+
+def _short_md(value: date) -> str:
+    return f"{value.month}.{value.day}.({_dow(value)})"
+
+
+def _schedule_cells(raw: tuple[str, ...]) -> tuple[str, str, str, str]:
+    cells = [re.sub(r"\s+", " ", (part or "").replace("\n", " ")).strip() for part in raw]
+    while cells and not cells[-1]:
+        cells.pop()
+    if len(cells) >= 4:
+        return (cells[0], cells[1], cells[2], cells[3])
+    if len(cells) == 3:
+        if cells[1] in {"오전", "오후"}:
+            return (cells[0], cells[1], cells[2], "")
+        return (cells[0], "", cells[1], cells[2])
+    if len(cells) == 2:
+        return (cells[0], "", cells[1], "")
+    return (cells[0] if cells else "", "", "", "")
+
+
+def _schedule_table_rows(
+    start: date | None,
+    end: date | None,
+    nights: int,
+    days: int,
+    plan: PlanDocument | None,
+) -> list[tuple[str, ...]]:
+    if start is None or end is None:
+        return []
+    rows: list[tuple[str, ...]] = [("일정", "시간", "세부일정", "비고")]
+    seen: set[str] = set()
+    source = list(_plan_get(plan, "schedule_rows", ()) or ())
+    for raw in source:
+        if not raw:
+            continue
+        blob = "".join(raw).replace(" ", "")
+        if blob.startswith("일자") or blob.startswith("일정") or "세부일정" in blob:
+            continue
+        label = re.sub(r"\s+", "", raw[0] or "")
+        if not label or label.startswith("※") or label in {"시간", "비고"}:
+            continue
+        key = f"{label}|{raw[1] if len(raw) > 1 else ''}"
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(_schedule_cells(raw))
+    if len(rows) == 1:
+        by_day = {item[0]: item[1] for item in _plan_get(plan, "itinerary", ())}
+        event = (plan.event_name.strip() if plan and plan.event_name else "") or "현지 일정"
+        city = (plan.city.strip() if plan and plan.city else "")
+        from_gimpo = bool(plan and "김포" in (_plan_get(plan, "airfare_note") or ""))
+        span = (end - start).days
+        for offset in range(span + 1):
+            day = date.fromordinal(start.toordinal() + offset)
+            summary = by_day.get(day) or _default_day_summary(offset, span, event, city, from_gimpo)
+            note = "직항" if "직항" in summary else ""
+            if note:
+                summary = summary.replace("직항", "").strip(" ,")
+            when = "오후" if offset == 0 else ("오전" if offset == span else "")
+            rows.append((_short_md(day), when, summary, note))
+    return rows
 
 
 def _default_day_summary(offset: int, span: int, event: str, city: str, from_gimpo: bool) -> str:
@@ -254,7 +330,7 @@ def _budget_text(
     daily_usd = sum(item.daily.amount_usd for item in items)
     meal_usd = sum(item.meal.amount_usd for item in items)
     grade_label = f"{grade} 지역" if grade else ""
-    head = f"◦ 총 {_won(total)}"
+    head = f"◦ 출장여비: 총 {_won(total)}"
     extras = [part for part in (grade_label, f"{nights}박 {days}일" if nights and days else "", f"{count}인" if count > 1 else "") if part]
     if extras:
         head += f"({', '.join(extras)})"
@@ -285,20 +361,8 @@ def _budget_text(
     prep_items = _plan_get(plan, "preparation_items", ()) if plan else ()
     if prep_items:
         prep_note = ", ".join(f"{label} {_won(truncate_to_ten(amount) * count)}" for label, amount in prep_items)
-    table_rows = [
-        ("구분", "비용(원)", "인원수", "산출내역(1인기준)"),
-        ("항공운임", f"{airfare:,}", person_label, f"{_won(airfare)}{_plan_get(plan, 'airfare_note') if plan else ''}"),
-        ("숙박", f"{lodging_krw:,}", person_label, lodging_detail),
-        ("식비", f"{meal_krw:,}", person_label, meal_detail),
-        ("일비", f"{daily_krw:,}", person_label, daily_detail),
-        ("준비금", f"{prep:,}", person_label, prep_note),
-        ("합계", f"{total:,}", person_label, ""),
-    ]
-    if domestic:
-        table_rows.insert(2, ("대중교통", f"{domestic:,}", person_label, f"{_won(domestic)}"))
     lines = [
         head,
-        *_table_lines(table_rows),
         f"  - 교통비 : {_won(transport)}",
         f"   ·왕복항공료 : {_won(airfare)}{_plan_get(plan, 'airfare_note') if plan else ''}",
     ]
@@ -335,6 +399,71 @@ def _budget_text(
         for label, amount in prep_items:
             lines.append(f"    ·{label} : {_won(truncate_to_ten(amount) * count)}")
     return "\n".join(lines)
+
+
+def _per_person(amount: int, count: int) -> str:
+    if count < 1:
+        return ""
+    return f"{amount // count:,}원"
+
+
+def _budget_table_rows(
+    results: TravelResult | list[TravelResult],
+    plan: PlanDocument | None,
+    grade: str,
+    nights: int,
+    days: int,
+) -> list[tuple[str, ...]]:
+    items = results if isinstance(results, list) else [results]
+    count = max(len(items), 1)
+    first = items[0]
+    airfare = sum(truncate_to_ten(item.airfare_krw) for item in items)
+    domestic_one = truncate_to_ten(int(_plan_get(plan, "domestic_krw", 0) or 0) if plan else 0)
+    domestic = domestic_one * count
+    lodging_krw = sum(truncate_to_ten(item.lodging.ceiling_krw) for item in items)
+    daily_krw = sum(truncate_to_ten(item.daily.amount_krw) for item in items)
+    meal_krw = sum(truncate_to_ten(item.meal.amount_krw) for item in items)
+    prep = sum(truncate_to_ten(item.preparation_krw) for item in items)
+    total = airfare + domestic + lodging_krw + daily_krw + meal_krw + prep
+    person_label = f"{count}인"
+    fx = getattr(first, "exchange_rate", 0) or 0
+    lodging_rates = {item.lodging.rate_usd for item in items}
+    rate = first.lodging.rate_usd if len(lodging_rates) == 1 else 0
+    lodging_boost_nights = sum(item.lodging_boost_nights for item in items)
+    daily_rates = {item.daily.rate_usd for item in items}
+    meal_rates = {item.meal.rate_usd for item in items}
+    daily_rate = first.daily.rate_usd if len(daily_rates) == 1 else 0
+    meal_rate = first.meal.rate_usd if len(meal_rates) == 1 else 0
+    if lodging_boost_nights and rate:
+        lodging_detail = f"${rate}*150%*{fx:g}원*{lodging_boost_nights}(박)"
+    elif rate and nights:
+        lodging_detail = f"${rate}*{nights}(박)"
+    else:
+        lodging_detail = _per_person(lodging_krw, count)
+    meal_detail = f"${meal_rate}*{days}(일)" if meal_rate and days else _per_person(meal_krw, count)
+    daily_detail = f"${daily_rate}*{days}(일)" if daily_rate and days else _per_person(daily_krw, count)
+    airfare_note = (_plan_get(plan, "airfare_note") or "").strip()
+    airfare_detail = airfare_note.strip("() ").strip() if airfare_note else _per_person(airfare, count)
+    prep_note = "여행자보험 등"
+    prep_items = _plan_get(plan, "preparation_items", ()) if plan else ()
+    if prep_items:
+        prep_note = ", ".join(f"{label} {_won(truncate_to_ten(amount) * count)}" for label, amount in prep_items)
+    rows: list[tuple[str, ...]] = [
+        ("구분", "비용(원)", "인원수", "산출내역(1인기준)"),
+        ("항공운임", f"{airfare:,}", person_label, airfare_detail),
+    ]
+    if domestic:
+        rows.append(("대중교통", f"{domestic:,}", person_label, _per_person(domestic, count)))
+    rows.extend(
+        [
+            ("숙박", f"{lodging_krw:,}", person_label, lodging_detail),
+            ("식비", f"{meal_krw:,}", person_label, meal_detail),
+            ("일비", f"{daily_krw:,}", person_label, daily_detail),
+            ("준비금", f"{prep:,}", person_label, prep_note),
+            ("합계", f"{total:,}", f"1인 기준({_won(total // count)})" if count else "", ""),
+        ]
+    )
+    return rows
 
 
 def _budget_who_text(name: str, title: str) -> str:
@@ -448,7 +577,7 @@ def _visible_text(payload: bytes) -> str:
     i = 0
     while i + 1 < len(payload):
         code = struct.unpack_from("<H", payload, i)[0]
-        if 1 <= code <= 8:
+        if 1 <= code <= 8 or code == 11:
             i += 16
             continue
         if code in (0, 13):
@@ -509,7 +638,9 @@ def _field_lines(value: str) -> list[str]:
     return lines or [""]
 
 
-def _header_with_nchars(header_rec: tuple, nchars: int, *, last: bool, extra: bool) -> bytes:
+def _header_with_nchars(
+    header_rec: tuple, nchars: int, *, last: bool, extra: bool, table: bool = False
+) -> bytes:
     hdr = bytearray(header_rec[4])
     flag = 0x80000000 if last else 0
     struct.pack_into("<I", hdr, 0, flag | nchars)
@@ -520,6 +651,9 @@ def _header_with_nchars(header_rec: tuple, nchars: int, *, last: bool, extra: bo
             hdr[11] = 0
         if len(hdr) >= 24:
             struct.pack_into("<I", hdr, 20, 0)
+    elif table and len(hdr) >= 8:
+        mask = struct.unpack_from("<I", hdr, 4)[0]
+        struct.pack_into("<I", hdr, 4, mask | 0x00000800)
     return _pack_record(header_rec[1], header_rec[2], bytes(hdr))
 
 
@@ -583,6 +717,93 @@ def _take_para_tail(records: list, start: int):
     return shape_rec, line_seg_rec, ctrl_rec, j
 
 
+def _nested_table_payload(n_rows: int, n_cols: int) -> bytes:
+    payload = struct.pack("<IHH", 0x04000006, n_rows, n_cols)
+    payload += struct.pack("<HHHHH", 0, 510, 510, 141, 141)
+    payload += struct.pack("<" + "H" * n_rows, *([n_cols] * n_rows))
+    payload += struct.pack("<HH", 3, 0)
+    return payload
+
+
+def _cell_list_header(col: int, row: int, width: int, height: int, header: bool) -> bytes:
+    flags = 0x00100020 if header or col >= 2 else 0x00000020
+    fill = 0x0010 if header else 0x0011
+    payload = bytearray(47)
+    struct.pack_into("<II", payload, 0, 1, flags)
+    struct.pack_into("<HHHH", payload, 8, col, row, 1, 1)
+    struct.pack_into("<II", payload, 16, width, height)
+    struct.pack_into("<HHHH", payload, 24, 510, 510, 141, 141)
+    struct.pack_into("<H", payload, 32, fill)
+    struct.pack_into("<I", payload, 34, width)
+    return bytes(payload)
+
+
+def _nested_ctrl_header(n_rows: int, instance: int, kind: str) -> bytes:
+    base = _SCHEDULE_CTRL if kind == "schedule" else _BUDGET_CTRL
+    row_h = 1656 if kind == "schedule" else 1748
+    ctrl = bytearray(base)
+    struct.pack_into("<I", ctrl, 20, row_h * max(n_rows, 1))
+    struct.pack_into("<I", ctrl, 36, instance)
+    return bytes(ctrl)
+
+
+def _emit_nested_cell(
+    rebuilt: list[bytes],
+    col: int,
+    text: str,
+    header: bool,
+    row: int,
+    text_level: int,
+    width: int,
+    height: int,
+) -> None:
+    list_hdr = _cell_list_header(col, row, width, height, header)
+    shape = _NESTED_SHAPE_HEAD if header else _NESTED_SHAPE_DATA
+    cell_level = text_level + 1
+    inner_level = text_level + 2
+    rebuilt.append(_pack_record(HWPTAG_LIST_HEADER, cell_level, list_hdr))
+    payload = _encode_text(text) + b"\r\x00"
+    nchars = max(len(payload) // 2, 1)
+    para = bytearray(_NESTED_PARA_HEADER)
+    struct.pack_into("<I", para, 0, 0x80000000 | nchars)
+    rebuilt.append(_pack_record(HWPTAG_PARA_HEADER, cell_level, bytes(para)))
+    rebuilt.append(_pack_record(HWPTAG_PARA_TEXT, inner_level, payload))
+    rebuilt.append(_pack_record(HWPTAG_PARA_CHAR_SHAPE, inner_level, _shape_payload(nchars, shape)))
+    rebuilt.append(_pack_record(HWPTAG_PARA_LINE_SEG, inner_level, _NESTED_LINE_SEG))
+
+
+def _emit_nested_table(
+    rebuilt: list[bytes],
+    rows: list[tuple[str, ...]],
+    text_level: int,
+    instance: int,
+    kind: str = "schedule",
+) -> None:
+    if len(rows) < 2:
+        return
+    n_cols = max(len(row) for row in rows)
+    widths = _SCHEDULE_WIDTHS if kind == "schedule" else _BUDGET_WIDTHS
+    if n_cols < 2:
+        return
+    row_h = 1656 if kind == "schedule" else 1748
+    rebuilt.append(_pack_record(HWPTAG_CTRL_HEADER, text_level, _nested_ctrl_header(len(rows), instance, kind)))
+    rebuilt.append(_pack_record(HWPTAG_TABLE, text_level + 1, _nested_table_payload(len(rows), n_cols)))
+    for index, row in enumerate(rows):
+        for col in range(n_cols):
+            text = re.sub(r"\s+", " ", (row[col] if col < len(row) else "") or "").replace("\n", " ").strip()
+            width = widths[col] if col < len(widths) else widths[-1]
+            _emit_nested_cell(
+                rebuilt,
+                col,
+                text,
+                header=index == 0,
+                row=index,
+                text_level=text_level,
+                width=width,
+                height=row_h,
+            )
+
+
 def _emit_paragraphs(
     rebuilt: list[bytes],
     header_rec,
@@ -594,6 +815,9 @@ def _emit_paragraphs(
     shape_rec,
     line_seg_rec,
     ctrl_rec,
+    nested_rows: list[tuple[str, ...]] | None = None,
+    nested_instance: int = 0x4748F441,
+    nested_kind: str = "schedule",
 ) -> None:
     extra_count = max(len(lines) - 1, 0)
     if extra_count and rebuilt:
@@ -601,10 +825,20 @@ def _emit_paragraphs(
         if list_tag == HWPTAG_LIST_HEADER and len(list_payload) >= 4:
             old_nparas = struct.unpack_from("<I", list_payload, 0)[0]
             rebuilt[-1] = _set_list_nparas(rebuilt[-1], old_nparas + extra_count)
+    if nested_rows:
+        prefix = prefix + _NESTED_TBL_MARK
     first_payload = prefix + _encode_text(lines[0]) + suffix
     nchars = len(first_payload) // 2
     if header_rec and header_rec[1] == HWPTAG_PARA_HEADER:
-        rebuilt.append(_header_with_nchars(header_rec, nchars, last=extra_count == 0, extra=False))
+        rebuilt.append(
+            _header_with_nchars(
+                header_rec,
+                nchars,
+                last=extra_count == 0,
+                extra=False,
+                table=bool(nested_rows),
+            )
+        )
     rebuilt.append(_pack_record(text_tag, text_level, first_payload))
     if shape_rec:
         rebuilt.append(
@@ -620,6 +854,8 @@ def _emit_paragraphs(
         )
     if ctrl_rec:
         rebuilt.append(_pack_record(ctrl_rec[1], ctrl_rec[2], ctrl_rec[4]))
+    if nested_rows:
+        _emit_nested_table(rebuilt, nested_rows, text_level, nested_instance, kind=nested_kind)
     for extra_i, extra in enumerate(lines[1:], start=1):
         extra_payload = _encode_text(extra) + suffix
         extra_nchars = len(extra_payload) // 2
@@ -706,7 +942,19 @@ def _replace_content(body: bytes, fields: dict[str, str]) -> bytes:
             i = j
             continue
         if tag == HWPTAG_PARA_TEXT and orig_index in mapping:
+            field_key = next((key for key, rec_index in zip(keys, bullet_ids) if rec_index == orig_index), "")
             lines = _field_lines(mapping[orig_index])
+            nested_rows = None
+            nested_instance = 0x4755E157
+            nested_kind = "schedule"
+            if field_key == "schedule":
+                nested_rows = fields.get("schedule_table") or None
+                lines = [lines[0]] + [line for line in lines[1:] if line.startswith("※")]
+            elif field_key == "budget":
+                nested_rows = fields.get("budget_table") or None
+                nested_instance = 0x4755E15A
+                nested_kind = "budget"
+                lines = [lines[0]] + [line for line in lines[1:] if line.startswith("※")]
             header_rec = records[i - 1] if i else None
             if rebuilt and header_rec and header_rec[1] == HWPTAG_PARA_HEADER:
                 rebuilt.pop()
@@ -725,6 +973,9 @@ def _replace_content(body: bytes, fields: dict[str, str]) -> bytes:
                 shape_rec,
                 line_seg_rec,
                 ctrl_rec,
+                nested_rows=nested_rows,
+                nested_instance=nested_instance,
+                nested_kind=nested_kind,
             )
             i = j
             continue

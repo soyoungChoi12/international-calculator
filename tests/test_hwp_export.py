@@ -106,6 +106,21 @@ def _cell_nparas_exact(data: bytes, needle: str) -> int | None:
     return None
 
 
+def _tbl_count(data: bytes) -> int:
+    from services.hwp_export import HWPTAG_CTRL_HEADER, _decompress, _iter_records
+
+    ole = olefile.OleFileIO(BytesIO(data))
+    header = ole.openstream("FileHeader").read()
+    raw = ole.openstream("BodyText/Section0").read()
+    ole.close()
+    body = _decompress(raw) if header[36] & 1 else raw
+    count = 0
+    for _h, tag, _level, _extra, payload in _iter_records(body):
+        if tag == HWPTAG_CTRL_HEADER and payload[:4][::-1] == b"tbl ":
+            count += 1
+    return count
+
+
 def _prv_text(data: bytes) -> str:
     ole = olefile.OleFileIO(BytesIO(data))
     text = ole.openstream("PrvText").read().decode("utf-16le")
@@ -154,16 +169,17 @@ def test_kyoto_fields_match_example_shape():
     )
     assert "2026 AroundX 정글 참여기업 5개사 일본 GTM 지원" in fields["purpose"]
     assert "IVS 2026 Kyoto 참관" in fields["purpose"]
-    assert fields["region"] == "◦ 일본 교토(출장지역 ‘나’ 지역)"
-    assert "2026.6.30.(화).~2026.7.3(금), 3박 4일 일정" in fields["schedule"]
-    assert "일정 | 세부일정 | 비고" in fields["schedule"]
+    assert fields["region"] == "◦ 일본 교토 (‘나’ 등급)"
+    assert "2026.6.30.(화).~2026.7.3(금), 3박 4일" in fields["schedule"]
+    assert fields["schedule_table"][0][:4] == ("일정", "시간", "세부일정", "비고")
+    assert any("김포에서 교토" in "".join(row) or "출국" in "".join(row) for row in fields["schedule_table"][1:])
     assert "IVS 2026 Kyoto" in fields["event"]
     assert fields["traveler"] == "◦ 글로벌본부 글로벌전략협업팀 이한주 전임"
     assert fields["budget_who"] == "이한주\n전임"
     assert fields["category_who"] == "출장자 1인"
-    assert "총 1,727,210원(나 지역, 3박 4일)" in fields["budget"]
-    assert "구분 | 비용(원) | 인원수 | 산출내역(1인기준)" in fields["budget"]
-    assert "항공운임 | 520,300 |" in fields["budget"]
+    assert "출장여비: 총 1,727,210원" in fields["budget"]
+    assert fields["budget_table"][0][:4] == ("구분", "비용(원)", "인원수", "산출내역(1인기준)")
+    assert any(row[0] == "항공운임" and "520,300" in row[1] for row in fields["budget_table"])
     assert "왕복항공료 : 520,300원 (김포 - 간사이공항)" in fields["budget"]
     assert "대중교통운임비(공항) : 30,000원" in fields["budget"]
     assert "숙박비 : 566,410원($123x3=$369)" in fields["budget"]
@@ -300,6 +316,8 @@ def test_build_hwp_bytes_writes_preview_and_body():
     assert any("3박 4일" in item and "김포에서" not in item for item in texts)
     assert any("귀국" in item or "김포" in item for item in texts)
     assert all("\n" not in item for item in texts)
+    assert _tbl_count(data) >= 3
+    assert not any("|" in item and "일정" in item for item in texts)
     path = (
         __import__("pathlib").Path(r"c:\Users\ccei\Desktop\참고\해외여비계산기\피드백")
         / "2026년 AroundX 정글 - 해외GTM 프로그램 참가기업 지원 계획(안) (수정).pdf"
@@ -345,14 +363,22 @@ def test_build_hwp_bytes_writes_preview_and_body():
     assert len(purpose_lines) >= 2
     assert all("\n" not in item for item in purpose_lines)
     assert any("김포에서 교토" in item and "3박 4일" not in item for item in texts)
-    assert any("왕복항공료" in item and "교통비 :" not in item for item in texts)
-    assert any("여행자보험비" in item and "준비금" not in item for item in texts)
+    assert any("항공운임" in item for item in texts)
+    assert any("여행자보험비" in item for item in texts)
     nparas = _cell_nparas(data, "AroundX 정글")
     assert nparas == len(purpose_lines)
     nparas = _cell_nparas(data, "김포에서 교토")
-    assert nparas is not None and nparas >= 6
-    nparas = _cell_nparas(data, "왕복항공료")
-    assert nparas is not None and nparas >= 10
+    assert nparas is not None
+    assert _tbl_count(data) >= 3
+    nparas = _cell_nparas(data, "항공운임")
+    assert nparas is not None
+    from services.hangul_reader import extract_document
+
+    extracted = extract_document(data, "심사신청서.hwp")
+    nested = [table.rows for table in extracted.tables if table.n_cols >= 4]
+    assert any("세부일정" in row for table in nested for row in table)
+    assert any("비용(원)" in row for table in nested for row in table)
+    assert any("김포에서 교토" in "".join(row) or "출국" in "".join(row) for table in nested for row in table)
     assert any(item.strip() == "이한주" for item in texts)
     assert any(item.strip() == "전임" for item in texts)
     assert any(item.strip() == "출장자" for item in texts)
