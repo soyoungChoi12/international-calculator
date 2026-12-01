@@ -24,20 +24,15 @@ HWPTAG_CTRL_HEADER = 71
 HWPTAG_LIST_HEADER = 72
 HWPTAG_TABLE = 77
 _DOW = "월화수목금토일"
-_NESTED_TBL_MARK = bytes.fromhex("0b00206c627400000000000000000b00")
-_TEMPLATE_TBL_CTRL = bytes.fromhex(
-    "206c627410032a08000000000000000005a500000be0000000000000"
-    "1b011b011b011b018510a54e000000000000"
-)
-_SCHEDULE_WIDTHS = (5557, 27296)
-_BUDGET_WIDTHS = (9400, 21355)
-_NESTED_SHAPE_HEAD = bytes.fromhex("000000000a000000")
-_NESTED_SHAPE_DATA = bytes.fromhex("000000000b000000")
-_NESTED_LINE_SEG = bytes.fromhex("0000000000000000b0040000b0040000fc0300005802000000000000ac18000000000600")
-_NESTED_PARA_HEADER = bytes.fromhex("050000800000000001000000010000000100000000800000")
-_NESTED_FILL_HEAD = 0x000A
-_NESTED_FILL_DATA = 0x0009
-_NESTED_CELL_FLAGS = 0x00000020
+_CONTENT_FIELDS = {
+    (1, 1): "purpose",
+    (1, 2): "region",
+    (1, 3): "schedule",
+    (1, 4): "event",
+    (1, 5): "traveler",
+    (1, 6): "budget",
+    (1, 7): "category",
+}
 
 
 def hwp_filename(traveler_name: str, title: str, when: date, extra_count: int = 0) -> str:
@@ -591,17 +586,10 @@ def _visible_text(payload: bytes) -> str:
     return "".join(chars)
 
 
-def _has_table_control(payload: bytes) -> bool:
-    i = 0
-    while i + 1 < len(payload):
-        code = struct.unpack_from("<H", payload, i)[0]
-        if 1 <= code <= 8:
-            if code == 2:
-                return True
-            i += 16
-            continue
-        i += 2
-    return False
+def _ctrl_id(payload: bytes) -> str:
+    if len(payload) < 4:
+        return ""
+    return payload[:4][::-1].decode("latin-1", errors="replace")
 
 
 def _split_prefix_suffix(payload: bytes) -> tuple[bytes, bytes]:
@@ -643,7 +631,6 @@ def _header_with_nchars(
     *,
     last: bool,
     extra: bool,
-    table: bool = False,
 ) -> bytes:
     hdr = bytearray(header_rec[4])
     flag = 0x80000000 if last else 0
@@ -655,9 +642,6 @@ def _header_with_nchars(
             hdr[11] = 0
         if len(hdr) >= 24:
             struct.pack_into("<I", hdr, 20, 0)
-    elif table and len(hdr) >= 8:
-        mask = struct.unpack_from("<I", hdr, 4)[0]
-        struct.pack_into("<I", hdr, 4, mask | 0x00000800)
     return _pack_record(header_rec[1], header_rec[2], bytes(hdr))
 
 
@@ -721,128 +705,6 @@ def _take_para_tail(records: list, start: int):
     return shape_rec, line_seg_rec, ctrl_rec, j
 
 
-def _nested_table_payload(n_rows: int, n_cols: int) -> bytes:
-    payload = struct.pack("<IHH", 0x0400000D, n_rows, n_cols)
-    payload += struct.pack("<HHHHH", 0, 510, 510, 141, 141)
-    payload += struct.pack("<" + "H" * n_rows, *([n_cols] * n_rows))
-    payload += struct.pack("<HH", 3, 0)
-    return payload
-
-
-def _cell_list_header(col: int, row: int, width: int, height: int, header: bool) -> bytes:
-    fill = _NESTED_FILL_HEAD if header else _NESTED_FILL_DATA
-    payload = bytearray(47)
-    struct.pack_into("<II", payload, 0, 1, _NESTED_CELL_FLAGS)
-    struct.pack_into("<HHHH", payload, 8, col, row, 1, 1)
-    struct.pack_into("<II", payload, 16, width, height)
-    struct.pack_into("<HHHH", payload, 24, 510, 510, 141, 141)
-    struct.pack_into("<H", payload, 32, fill)
-    struct.pack_into("<I", payload, 34, width)
-    return bytes(payload)
-
-
-def _nested_ctrl_header(n_rows: int, instance: int, kind: str) -> bytes:
-    widths = _SCHEDULE_WIDTHS if kind == "schedule" else _BUDGET_WIDTHS
-    row_h = 1656 if kind == "schedule" else 1748
-    ctrl = bytearray(_TEMPLATE_TBL_CTRL)
-    if len(ctrl) == 46:
-        ctrl.extend(b"\x00\x00")
-    attr = struct.unpack_from("<I", ctrl, 4)[0] | 0x00002000
-    struct.pack_into("<I", ctrl, 4, attr)
-    struct.pack_into("<I", ctrl, 16, sum(widths))
-    struct.pack_into("<I", ctrl, 20, row_h * max(n_rows, 1))
-    struct.pack_into("<I", ctrl, 24, 1 if kind == "schedule" else 2)
-    struct.pack_into("<I", ctrl, 36, instance)
-    return bytes(ctrl)
-
-
-def _two_col_rows(rows: list[tuple[str, ...]], kind: str) -> list[tuple[str, str]]:
-    converted: list[tuple[str, str]] = []
-    for index, row in enumerate(rows):
-        cells = [(part or "").strip() for part in row] + [""] * 4
-        if kind == "schedule":
-            if index == 0:
-                converted.append(("일정", "세부일정"))
-                continue
-            detail = " ".join(part for part in (cells[1], cells[2]) if part)
-            if cells[3]:
-                detail = f"{detail} ({cells[3]})".strip()
-            converted.append((cells[0], detail))
-        else:
-            if index == 0:
-                converted.append(("구분", "비용(원)"))
-                continue
-            extras: list[str] = []
-            if cells[2] and cells[2] != "1인":
-                extras.append(cells[2])
-            detail = cells[3]
-            amount_digits = cells[1].replace(",", "").replace("원", "")
-            detail_digits = detail.replace(",", "").replace("원", "")
-            if detail and detail_digits != amount_digits:
-                extras.append(detail)
-            right = cells[1]
-            if extras:
-                right = f"{right} ({', '.join(extras)})"
-            converted.append((cells[0], right))
-    return converted
-
-
-def _emit_nested_cell(
-    rebuilt: list[bytes],
-    col: int,
-    text: str,
-    header: bool,
-    row: int,
-    text_level: int,
-    width: int,
-    height: int,
-) -> None:
-    list_hdr = _cell_list_header(col, row, width, height, header)
-    shape = _NESTED_SHAPE_HEAD if header else _NESTED_SHAPE_DATA
-    cell_level = text_level + 1
-    inner_level = text_level + 2
-    rebuilt.append(_pack_record(HWPTAG_LIST_HEADER, cell_level, list_hdr))
-    payload = _encode_text(text) + b"\r\x00"
-    nchars = max(len(payload) // 2, 1)
-    para = bytearray(_NESTED_PARA_HEADER)
-    struct.pack_into("<I", para, 0, 0x80000000 | nchars)
-    rebuilt.append(_pack_record(HWPTAG_PARA_HEADER, cell_level, bytes(para)))
-    rebuilt.append(_pack_record(HWPTAG_PARA_TEXT, inner_level, payload))
-    rebuilt.append(_pack_record(HWPTAG_PARA_CHAR_SHAPE, inner_level, _shape_payload(nchars, shape)))
-    rebuilt.append(_pack_record(HWPTAG_PARA_LINE_SEG, inner_level, _NESTED_LINE_SEG))
-
-
-def _emit_nested_table(
-    rebuilt: list[bytes],
-    rows: list[tuple[str, ...]],
-    text_level: int,
-    instance: int,
-    kind: str = "schedule",
-) -> None:
-    rows = _two_col_rows(rows, kind)
-    if len(rows) < 2:
-        return
-    n_cols = 2
-    widths = _SCHEDULE_WIDTHS if kind == "schedule" else _BUDGET_WIDTHS
-    row_h = 1656 if kind == "schedule" else 1748
-    rebuilt.append(_pack_record(HWPTAG_CTRL_HEADER, text_level, _nested_ctrl_header(len(rows), instance, kind)))
-    rebuilt.append(_pack_record(HWPTAG_TABLE, text_level + 1, _nested_table_payload(len(rows), n_cols)))
-    for index, row in enumerate(rows):
-        for col in range(n_cols):
-            text = re.sub(r"\s+", " ", (row[col] if col < len(row) else "") or "").replace("\n", " ").strip()
-            width = widths[col] if col < len(widths) else widths[-1]
-            _emit_nested_cell(
-                rebuilt,
-                col,
-                text,
-                header=index == 0,
-                row=index,
-                text_level=text_level,
-                width=width,
-                height=row_h,
-            )
-
-
 def _emit_paragraphs(
     rebuilt: list[bytes],
     header_rec,
@@ -854,19 +716,14 @@ def _emit_paragraphs(
     shape_rec,
     line_seg_rec,
     ctrl_rec,
-    nested_rows: list[tuple[str, ...]] | None = None,
-    nested_instance: int = 0x4748F441,
-    nested_kind: str = "schedule",
 ) -> None:
     extra_count = max(len(lines) - 1, 0)
-    has_table = bool(nested_rows and len(nested_rows) >= 2)
     if extra_count and rebuilt:
         list_tag, _, list_payload = _unpack_packed(rebuilt[-1])
         if list_tag == HWPTAG_LIST_HEADER and len(list_payload) >= 4:
             old_nparas = struct.unpack_from("<I", list_payload, 0)[0]
             rebuilt[-1] = _set_list_nparas(rebuilt[-1], old_nparas + extra_count)
-    first_prefix = prefix + _NESTED_TBL_MARK if has_table else prefix
-    first_payload = first_prefix + _encode_text(lines[0]) + suffix
+    first_payload = prefix + _encode_text(lines[0]) + suffix
     nchars = len(first_payload) // 2
     if header_rec and header_rec[1] == HWPTAG_PARA_HEADER:
         rebuilt.append(
@@ -875,7 +732,6 @@ def _emit_paragraphs(
                 nchars,
                 last=extra_count == 0,
                 extra=False,
-                table=has_table,
             )
         )
     rebuilt.append(_pack_record(text_tag, text_level, first_payload))
@@ -893,8 +749,6 @@ def _emit_paragraphs(
         )
     if ctrl_rec:
         rebuilt.append(_pack_record(ctrl_rec[1], ctrl_rec[2], ctrl_rec[4]))
-    if has_table:
-        _emit_nested_table(rebuilt, nested_rows, text_level, nested_instance, kind=nested_kind)
     for extra_i, extra in enumerate(lines[1:], start=1):
         extra_payload = _encode_text(extra) + suffix
         extra_nchars = len(extra_payload) // 2
@@ -926,101 +780,248 @@ def _emit_paragraphs(
             )
 
 
+def _cell_span(payload: bytes) -> tuple[int, int, int, int] | None:
+    if len(payload) < 24:
+        return None
+    col, row, colspan, rowspan = struct.unpack_from("<HHHH", payload, 8)
+    if colspan > 20 or rowspan > 40:
+        return None
+    return col, row, colspan, rowspan
+
+
+def _outer_cells(records: list) -> list[tuple[int, int, int, int]]:
+    cells: list[tuple[int, int, int, int]] = []
+    starts: list[tuple[int, int, int]] = []
+    for index, (_header, tag, level, _extra, payload) in enumerate(records):
+        if tag != HWPTAG_LIST_HEADER or level != 2:
+            continue
+        span = _cell_span(payload)
+        if span is None:
+            continue
+        starts.append((index, span[0], span[1]))
+    for pos, (index, col, row) in enumerate(starts):
+        end = starts[pos + 1][0] if pos + 1 < len(starts) else len(records)
+        cells.append((index, end, col, row))
+    return cells
+
+
+def _first_para_text_index(records: list, start: int, end: int) -> int | None:
+    for index in range(start, end):
+        if records[index][1] == HWPTAG_PARA_TEXT and records[index][2] == 3:
+            return index
+    return None
+
+
+def _cell_plain_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _rewrite_para_text(records: list, pt_index: int, text: str) -> None:
+    header, tag, level, extra, payload = records[pt_index]
+    prefix, suffix = _split_prefix_suffix(payload)
+    if not suffix:
+        suffix = b"\r\x00"
+    orig_content = payload[len(prefix) : len(payload) - len(suffix)]
+    orig_n = max(len(orig_content) // 2, 0)
+    encoded = _encode_text(_cell_plain_text(text))
+    # Hangul rejects CR-only nested cells, and also extra wrapped
+    # paragraphs whose nchars shrinks below existing LINE_SEG positions.
+    if orig_n and len(encoded) // 2 < orig_n:
+        encoded += b" \x00" * (orig_n - len(encoded) // 2)
+    if not encoded:
+        encoded = b" \x00"
+    new_payload = prefix + encoded + suffix
+    nchars = max(len(new_payload) // 2, 1)
+    records[pt_index] = (header, tag, level, extra, new_payload)
+    orig_nchars = max(len(payload) // 2, 1)
+    if nchars == orig_nchars:
+        return
+    ph_index = pt_index - 1
+    if ph_index >= 0 and records[ph_index][1] == HWPTAG_PARA_HEADER:
+        hdr = bytearray(records[ph_index][4])
+        flag = struct.unpack_from("<I", hdr, 0)[0] & 0x80000000
+        struct.pack_into("<I", hdr, 0, flag | nchars)
+        rec = records[ph_index]
+        records[ph_index] = (rec[0], rec[1], rec[2], rec[3], bytes(hdr))
+    cs_index = pt_index + 1
+    if cs_index < len(records) and records[cs_index][1] == HWPTAG_PARA_CHAR_SHAPE:
+        rec = records[cs_index]
+        records[cs_index] = (rec[0], rec[1], rec[2], rec[3], _shape_payload(nchars, rec[4]))
+
+
+def _nested_tables(records: list) -> list[tuple[int, int, int]]:
+    tables: list[tuple[int, int, int]] = []
+    for index, (_header, tag, level, _extra, payload) in enumerate(records):
+        if tag == HWPTAG_CTRL_HEADER and _ctrl_id(payload) == "tbl " and level >= 3:
+            tables.append((index, level, len(records)))
+    for pos, (index, level, _end) in enumerate(tables):
+        end = tables[pos + 1][0] if pos + 1 < len(tables) else len(records)
+        tables[pos] = (index, level, end)
+    return tables
+
+
+def _nested_cells(records: list, start: int, end: int, table_level: int) -> dict[tuple[int, int], list[int]]:
+    cells: dict[tuple[int, int], list[int]] = {}
+    list_level = table_level + 1
+    text_level = table_level + 2
+    for index in range(start + 1, end):
+        tag, level, payload = records[index][1], records[index][2], records[index][4]
+        if tag == HWPTAG_LIST_HEADER and level < list_level:
+            break
+        if tag != HWPTAG_LIST_HEADER or level != list_level:
+            continue
+        span = _cell_span(payload)
+        if span is None:
+            continue
+        col, row, _cs, _rs = span
+        pts: list[int] = []
+        for look in range(index + 1, end):
+            look_tag, look_level = records[look][1], records[look][2]
+            if look_tag == HWPTAG_LIST_HEADER and look_level <= list_level:
+                break
+            if look_tag == HWPTAG_PARA_TEXT and look_level == text_level:
+                pts.append(look)
+        if pts:
+            cells[(col, row)] = pts
+    return cells
+
+
+def _clear_cell(records: list, cells: dict[tuple[int, int], list[int]], col: int, row: int) -> None:
+    for pt_index in cells.get((col, row), ()):
+        _rewrite_para_text(records, pt_index, "")
+
+
+def _set_cell(records: list, cells: dict[tuple[int, int], list[int]], col: int, row: int, text: str) -> None:
+    pts = cells.get((col, row), ())
+    if not pts:
+        return
+    _rewrite_para_text(records, pts[0], text)
+    for pt_index in pts[1:]:
+        _rewrite_para_text(records, pt_index, "")
+
+
+def _fill_schedule_table(records: list, rows: list[tuple[str, ...]]) -> None:
+    tables = _nested_tables(records)
+    if not tables:
+        return
+    start, level, end = tables[0]
+    cells = _nested_cells(records, start, end, level)
+    date_rows = sorted({row for col, row in cells if col == 0 and row >= 1})
+    data = [tuple((part or "").strip() for part in row) + ("", "", "", "") for row in rows[1:]]
+    for slot, date_row in enumerate(date_rows):
+        next_date = date_rows[slot + 1] if slot + 1 < len(date_rows) else max(row for _col, row in cells) + 1
+        if slot < len(data):
+            day, when, detail, note = data[slot][:4]
+            _set_cell(records, cells, 0, date_row, day)
+            pm_row = date_row + 1 if next_date > date_row + 1 else date_row
+            if when == "오후" and pm_row != date_row:
+                _set_cell(records, cells, 1, date_row, "")
+                _set_cell(records, cells, 2, date_row, "")
+                _set_cell(records, cells, 1, pm_row, when)
+                _set_cell(records, cells, 2, pm_row, detail)
+            else:
+                _set_cell(records, cells, 1, date_row, when)
+                _set_cell(records, cells, 2, date_row, detail)
+                if pm_row != date_row:
+                    _clear_cell(records, cells, 1, pm_row)
+                    _clear_cell(records, cells, 2, pm_row)
+            _set_cell(records, cells, 3, date_row, note)
+        else:
+            _clear_cell(records, cells, 0, date_row)
+            for row in range(date_row, next_date):
+                _clear_cell(records, cells, 1, row)
+                _clear_cell(records, cells, 2, row)
+                _clear_cell(records, cells, 3, row)
+
+
+def _fill_budget_table(records: list, rows: list[tuple[str, ...]]) -> None:
+    tables = _nested_tables(records)
+    if len(tables) < 2:
+        return
+    start, level, end = tables[1]
+    cells = _nested_cells(records, start, end, level)
+    by_label: dict[str, int] = {}
+    for (col, row), pts in cells.items():
+        if col != 0 or row < 1 or not pts:
+            continue
+        label = _visible_text(records[pts[0]][4]).replace(" ", "")
+        if label:
+            by_label[label] = row
+    extras: dict[str, str] = {}
+    mapped: list[tuple[str, str, str, str]] = []
+    for raw in rows[1:]:
+        parts = [(part or "").strip() for part in raw] + [""] * 4
+        label, amount, people, detail = parts[:4]
+        if label == "대중교통":
+            extras["항공운임"] = " / ".join(
+                part for part in (extras.get("항공운임", ""), f"대중교통 {amount}원") if part
+            )
+            continue
+        mapped.append((label, amount, people, detail))
+    for label, amount, people, detail in mapped:
+        row = by_label.get(label.replace(" ", ""))
+        if row is None:
+            continue
+        extra = extras.get(label, "")
+        if extra:
+            detail = f"{detail} {extra}".strip() if detail else extra
+        _set_cell(records, cells, 2, row, amount)
+        _set_cell(records, cells, 3, row, people)
+        _set_cell(records, cells, 4, row, detail)
+        if label == "준비금":
+            note = detail if detail and "$" not in detail and "＄" not in detail else "여행자보험 등"
+            _set_cell(records, cells, 1, row, note)
+
+
+def _rewrite_cell_lines(records: list, start: int, end: int, lines: list[str], text_level: int = 3) -> None:
+    pts = [
+        index
+        for index in range(start, end)
+        if records[index][1] == HWPTAG_PARA_TEXT and records[index][2] == text_level
+    ]
+    if not pts:
+        return
+    for offset, pt_index in enumerate(pts):
+        if offset == len(pts) - 1 and len(lines) > len(pts):
+            text = " ".join(lines[offset:])
+        elif offset < len(lines):
+            text = lines[offset]
+        else:
+            text = ""
+        _rewrite_para_text(records, pt_index, text)
+
+
 def _replace_content(body: bytes, fields: dict[str, str]) -> bytes:
     records = list(_iter_records(body))
-    texts: list[tuple[int, str, bytes]] = []
-    for index, (_header, tag, _level, _extra, payload) in enumerate(records):
-        if tag != HWPTAG_PARA_TEXT:
-            continue
-        texts.append((index, _visible_text(payload), payload))
-
-    bullet_ids = []
-    empty_ids = []
-    for rec_index, visible, payload in texts:
-        stripped = visible.replace(" ", "").strip()
-        if stripped in {"◦", "◦I"}:
-            bullet_ids.append(rec_index)
-        elif visible.strip() == "" and _has_table_control(payload):
-            empty_ids.append(rec_index)
-
-    mapping: dict[int, str] = {}
-    keys = ["purpose", "region", "schedule", "event", "traveler", "budget", "category"]
-    for rec_index, key in zip(bullet_ids, keys):
-        mapping[rec_index] = fields[key]
-    if empty_ids:
-        mapping[empty_ids[0]] = fields["budget_who"]
-
-    header_inserts: dict[int, str] = {}
-    for index, (_header, tag, _level, _extra, _payload) in enumerate(records):
-        if tag != HWPTAG_PARA_HEADER:
-            continue
-        nxt = records[index + 1][1] if index + 1 < len(records) else None
-        if nxt != HWPTAG_PARA_TEXT:
-            header_inserts[index] = _wrap_text(fields.get("category_who", "출장자 1인"), 4)
-
-    rebuilt: list[bytes] = []
-    i = 0
-    while i < len(records):
-        _header, tag, level, _extra, payload = records[i]
-        orig_index = i
-        if tag == HWPTAG_PARA_HEADER and orig_index in header_inserts:
-            lines = _field_lines(header_inserts[orig_index])
-            shape_rec, line_seg_rec, ctrl_rec, j = _take_para_tail(records, i + 1)
-            _emit_paragraphs(
-                rebuilt,
-                records[i],
-                HWPTAG_PARA_TEXT,
-                3,
-                b"",
-                b"\r\x00",
-                lines,
-                shape_rec,
-                line_seg_rec,
-                ctrl_rec,
-            )
-            i = j
-            continue
-        if tag == HWPTAG_PARA_TEXT and orig_index in mapping:
-            field_key = next((key for key, rec_index in zip(keys, bullet_ids) if rec_index == orig_index), "")
-            lines = _field_lines(mapping[orig_index])
-            nested_rows = None
-            nested_instance = 0x4755E157
-            nested_kind = "schedule"
-            if field_key == "schedule":
-                nested_rows = fields.get("schedule_table") or None
-                lines = [lines[0]] + [line for line in lines[1:] if line.startswith("※")]
-            elif field_key == "budget":
-                nested_rows = fields.get("budget_table") or None
-                nested_instance = 0x4755E15A
-                nested_kind = "budget"
-                lines = [lines[0]] + [line for line in lines[1:] if line.startswith("※")]
-            header_rec = records[i - 1] if i else None
-            if rebuilt and header_rec and header_rec[1] == HWPTAG_PARA_HEADER:
-                rebuilt.pop()
-            prefix, suffix = _split_prefix_suffix(payload)
-            if not suffix:
-                suffix = b"\r\x00"
-            shape_rec, line_seg_rec, ctrl_rec, j = _take_para_tail(records, i + 1)
-            _emit_paragraphs(
-                rebuilt,
-                header_rec,
-                tag,
-                level,
-                prefix,
-                suffix,
-                lines,
-                shape_rec,
-                line_seg_rec,
-                ctrl_rec,
-                nested_rows=nested_rows,
-                nested_instance=nested_instance,
-                nested_kind=nested_kind,
-            )
-            i = j
-            continue
-        rebuilt.append(_pack_record(tag, level, payload))
-        i += 1
-    return b"".join(rebuilt)
+    for start, end, col, row in _outer_cells(records):
+        key = _CONTENT_FIELDS.get((col, row))
+        if key in {"purpose", "region", "event", "traveler", "category"}:
+            _rewrite_cell_lines(records, start, end, _field_lines(fields[key]))
+        elif key == "schedule":
+            pt_index = _first_para_text_index(records, start, end)
+            if pt_index is not None:
+                _rewrite_para_text(records, pt_index, _field_lines(fields[key])[0])
+        elif key == "budget":
+            lines = _field_lines(fields[key])
+            pt_index = _first_para_text_index(records, start, end)
+            if pt_index is not None:
+                _rewrite_para_text(records, pt_index, lines[0])
+            seen = False
+            wrote_note = False
+            for index in range(start, end):
+                if records[index][1] != HWPTAG_PARA_TEXT or records[index][2] != 3:
+                    continue
+                if not seen:
+                    seen = True
+                    continue
+                vis = _visible_text(records[index][4]).strip()
+                if vis.startswith("*") or vis.startswith("※"):
+                    note = "※실비 정산 예정" if (not wrote_note and "실비 정산" in fields[key]) else ""
+                    _rewrite_para_text(records, index, note)
+                    wrote_note = True
+    _fill_schedule_table(records, list(fields.get("schedule_table") or ()))
+    _fill_budget_table(records, list(fields.get("budget_table") or ()))
+    return b"".join(_pack_record(tag, level, payload) for _h, tag, level, _e, payload in records)
 
 
 def _prv_text(fields: dict[str, str]) -> str:
