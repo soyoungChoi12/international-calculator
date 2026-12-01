@@ -106,6 +106,41 @@ def _cell_nparas_exact(data: bytes, needle: str) -> int | None:
     return None
 
 
+def _nested_style_ids(data: bytes) -> tuple[set[int], set[int]]:
+    import struct
+
+    from services.hwp_export import (
+        HWPTAG_LIST_HEADER,
+        HWPTAG_PARA_CHAR_SHAPE,
+        HWPTAG_CTRL_HEADER,
+        _decompress,
+        _iter_records,
+    )
+
+    ole = olefile.OleFileIO(BytesIO(data))
+    header = ole.openstream("FileHeader").read()
+    raw = ole.openstream("BodyText/Section0").read()
+    ole.close()
+    body = _decompress(raw) if header[36] & 1 else raw
+    fills: set[int] = set()
+    shapes: set[int] = set()
+    in_nested = False
+    for _h, tag, level, _extra, payload in _iter_records(body):
+        if tag == HWPTAG_CTRL_HEADER and payload[:4][::-1] == b"tbl ":
+            in_nested = level >= 3
+            continue
+        if in_nested and tag == HWPTAG_LIST_HEADER and level == 2:
+            in_nested = False
+        if not in_nested:
+            continue
+        if tag == HWPTAG_LIST_HEADER and len(payload) >= 34:
+            fills.add(struct.unpack_from("<H", payload, 32)[0])
+        if tag == HWPTAG_PARA_CHAR_SHAPE:
+            for offset in range(0, len(payload) - 7, 8):
+                shapes.add(struct.unpack_from("<I", payload, offset + 4)[0])
+    return fills, shapes
+
+
 def _tbl_count(data: bytes) -> int:
     from services.hwp_export import HWPTAG_CTRL_HEADER, _decompress, _iter_records
 
@@ -374,8 +409,12 @@ def test_build_hwp_bytes_writes_preview_and_body():
     assert nparas is not None
     from services.hangul_reader import extract_document
 
+    fills, shapes = _nested_style_ids(data)
+    assert fills <= {3, 5, 6, 7, 8, 9, 10, 11}
+    assert shapes <= set(range(7, 17))
     extracted = extract_document(data, "심사신청서.hwp")
-    nested = [table.rows for table in extracted.tables if table.n_cols >= 4]
+    nested = [table.rows for table in extracted.tables if table.n_cols >= 2]
+    assert any(table.n_cols == 2 for table in extracted.tables)
     assert any("세부일정" in row for table in nested for row in table)
     assert any("비용(원)" in row for table in nested for row in table)
     assert any("김포에서 교토" in "".join(row) or "출국" in "".join(row) for table in nested for row in table)

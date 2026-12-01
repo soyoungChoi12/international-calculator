@@ -25,20 +25,19 @@ HWPTAG_LIST_HEADER = 72
 HWPTAG_TABLE = 77
 _DOW = "월화수목금토일"
 _NESTED_TBL_MARK = bytes.fromhex("0b00206c627400000000000000000b00")
-_SCHEDULE_CTRL = bytes.fromhex(
-    "206c627411232a280000000000000000ac7d00002a91000001000000"
-    "1b011b011b011b0157e15547000000000000"
+_TEMPLATE_TBL_CTRL = bytes.fromhex(
+    "206c627410032a08000000000000000005a500000be0000000000000"
+    "1b011b011b011b018510a54e000000000000"
 )
-_BUDGET_CTRL = bytes.fromhex(
-    "206c627410222a080000000000000000a87b0000cc2f000002000000"
-    "8d008d008d008d005ae15547000000000000"
-)
-_SCHEDULE_WIDTHS = (4486, 2631, 19773, 5282)
-_BUDGET_WIDTHS = (9701, 6056, 4126, 11773)
-_NESTED_SHAPE_HEAD = bytes.fromhex("0000000017000000")
-_NESTED_SHAPE_DATA = bytes.fromhex("000000001a000000")
-_NESTED_LINE_SEG = bytes.fromhex("00000000000000002003000020030000a8020000e0010000000000004049000000000600")
+_SCHEDULE_WIDTHS = (5557, 27296)
+_BUDGET_WIDTHS = (9400, 21355)
+_NESTED_SHAPE_HEAD = bytes.fromhex("000000000a000000")
+_NESTED_SHAPE_DATA = bytes.fromhex("000000000b000000")
+_NESTED_LINE_SEG = bytes.fromhex("0000000000000000b0040000b0040000fc0300005802000000000000ac18000000000600")
 _NESTED_PARA_HEADER = bytes.fromhex("050000800000000001000000010000000100000000800000")
+_NESTED_FILL_HEAD = 0x000A
+_NESTED_FILL_DATA = 0x0009
+_NESTED_CELL_FLAGS = 0x00000020
 
 
 def hwp_filename(traveler_name: str, title: str, when: date, extra_count: int = 0) -> str:
@@ -639,7 +638,12 @@ def _field_lines(value: str) -> list[str]:
 
 
 def _header_with_nchars(
-    header_rec: tuple, nchars: int, *, last: bool, extra: bool, table: bool = False
+    header_rec: tuple,
+    nchars: int,
+    *,
+    last: bool,
+    extra: bool,
+    table: bool = False,
 ) -> bytes:
     hdr = bytearray(header_rec[4])
     flag = 0x80000000 if last else 0
@@ -718,7 +722,7 @@ def _take_para_tail(records: list, start: int):
 
 
 def _nested_table_payload(n_rows: int, n_cols: int) -> bytes:
-    payload = struct.pack("<IHH", 0x04000006, n_rows, n_cols)
+    payload = struct.pack("<IHH", 0x0400000D, n_rows, n_cols)
     payload += struct.pack("<HHHHH", 0, 510, 510, 141, 141)
     payload += struct.pack("<" + "H" * n_rows, *([n_cols] * n_rows))
     payload += struct.pack("<HH", 3, 0)
@@ -726,10 +730,9 @@ def _nested_table_payload(n_rows: int, n_cols: int) -> bytes:
 
 
 def _cell_list_header(col: int, row: int, width: int, height: int, header: bool) -> bytes:
-    flags = 0x00100020 if header or col >= 2 else 0x00000020
-    fill = 0x0010 if header else 0x0011
+    fill = _NESTED_FILL_HEAD if header else _NESTED_FILL_DATA
     payload = bytearray(47)
-    struct.pack_into("<II", payload, 0, 1, flags)
+    struct.pack_into("<II", payload, 0, 1, _NESTED_CELL_FLAGS)
     struct.pack_into("<HHHH", payload, 8, col, row, 1, 1)
     struct.pack_into("<II", payload, 16, width, height)
     struct.pack_into("<HHHH", payload, 24, 510, 510, 141, 141)
@@ -739,12 +742,49 @@ def _cell_list_header(col: int, row: int, width: int, height: int, header: bool)
 
 
 def _nested_ctrl_header(n_rows: int, instance: int, kind: str) -> bytes:
-    base = _SCHEDULE_CTRL if kind == "schedule" else _BUDGET_CTRL
+    widths = _SCHEDULE_WIDTHS if kind == "schedule" else _BUDGET_WIDTHS
     row_h = 1656 if kind == "schedule" else 1748
-    ctrl = bytearray(base)
+    ctrl = bytearray(_TEMPLATE_TBL_CTRL)
+    if len(ctrl) == 46:
+        ctrl.extend(b"\x00\x00")
+    attr = struct.unpack_from("<I", ctrl, 4)[0] | 0x00002000
+    struct.pack_into("<I", ctrl, 4, attr)
+    struct.pack_into("<I", ctrl, 16, sum(widths))
     struct.pack_into("<I", ctrl, 20, row_h * max(n_rows, 1))
+    struct.pack_into("<I", ctrl, 24, 1 if kind == "schedule" else 2)
     struct.pack_into("<I", ctrl, 36, instance)
     return bytes(ctrl)
+
+
+def _two_col_rows(rows: list[tuple[str, ...]], kind: str) -> list[tuple[str, str]]:
+    converted: list[tuple[str, str]] = []
+    for index, row in enumerate(rows):
+        cells = [(part or "").strip() for part in row] + [""] * 4
+        if kind == "schedule":
+            if index == 0:
+                converted.append(("일정", "세부일정"))
+                continue
+            detail = " ".join(part for part in (cells[1], cells[2]) if part)
+            if cells[3]:
+                detail = f"{detail} ({cells[3]})".strip()
+            converted.append((cells[0], detail))
+        else:
+            if index == 0:
+                converted.append(("구분", "비용(원)"))
+                continue
+            extras: list[str] = []
+            if cells[2] and cells[2] != "1인":
+                extras.append(cells[2])
+            detail = cells[3]
+            amount_digits = cells[1].replace(",", "").replace("원", "")
+            detail_digits = detail.replace(",", "").replace("원", "")
+            if detail and detail_digits != amount_digits:
+                extras.append(detail)
+            right = cells[1]
+            if extras:
+                right = f"{right} ({', '.join(extras)})"
+            converted.append((cells[0], right))
+    return converted
 
 
 def _emit_nested_cell(
@@ -779,12 +819,11 @@ def _emit_nested_table(
     instance: int,
     kind: str = "schedule",
 ) -> None:
+    rows = _two_col_rows(rows, kind)
     if len(rows) < 2:
         return
-    n_cols = max(len(row) for row in rows)
+    n_cols = 2
     widths = _SCHEDULE_WIDTHS if kind == "schedule" else _BUDGET_WIDTHS
-    if n_cols < 2:
-        return
     row_h = 1656 if kind == "schedule" else 1748
     rebuilt.append(_pack_record(HWPTAG_CTRL_HEADER, text_level, _nested_ctrl_header(len(rows), instance, kind)))
     rebuilt.append(_pack_record(HWPTAG_TABLE, text_level + 1, _nested_table_payload(len(rows), n_cols)))
@@ -820,14 +859,14 @@ def _emit_paragraphs(
     nested_kind: str = "schedule",
 ) -> None:
     extra_count = max(len(lines) - 1, 0)
+    has_table = bool(nested_rows and len(nested_rows) >= 2)
     if extra_count and rebuilt:
         list_tag, _, list_payload = _unpack_packed(rebuilt[-1])
         if list_tag == HWPTAG_LIST_HEADER and len(list_payload) >= 4:
             old_nparas = struct.unpack_from("<I", list_payload, 0)[0]
             rebuilt[-1] = _set_list_nparas(rebuilt[-1], old_nparas + extra_count)
-    if nested_rows:
-        prefix = prefix + _NESTED_TBL_MARK
-    first_payload = prefix + _encode_text(lines[0]) + suffix
+    first_prefix = prefix + _NESTED_TBL_MARK if has_table else prefix
+    first_payload = first_prefix + _encode_text(lines[0]) + suffix
     nchars = len(first_payload) // 2
     if header_rec and header_rec[1] == HWPTAG_PARA_HEADER:
         rebuilt.append(
@@ -836,7 +875,7 @@ def _emit_paragraphs(
                 nchars,
                 last=extra_count == 0,
                 extra=False,
-                table=bool(nested_rows),
+                table=has_table,
             )
         )
     rebuilt.append(_pack_record(text_tag, text_level, first_payload))
@@ -854,7 +893,7 @@ def _emit_paragraphs(
         )
     if ctrl_rec:
         rebuilt.append(_pack_record(ctrl_rec[1], ctrl_rec[2], ctrl_rec[4]))
-    if nested_rows:
+    if has_table:
         _emit_nested_table(rebuilt, nested_rows, text_level, nested_instance, kind=nested_kind)
     for extra_i, extra in enumerate(lines[1:], start=1):
         extra_payload = _encode_text(extra) + suffix
